@@ -16,6 +16,7 @@
  const peer=new Peer(crypto.randomUUID(),options);
  let pipe,call,ready=false,visible=false,lastState,pending=false,session,ended=false,challenge='',guard;
  let clock=performance.now(),frames=0,paint=clock,painted=0;
+ setInterval(()=>{if(!ended&&pending&&pipe?.open)pipe.send({type:'alive'})},5000);
  function fail(title='连接已中断',detail='请确认演示主机在线，或切换 Wi-Fi 和手机流量后重试。'){
   if(ended)return;
   ended=true;clearTimeout(guard);panel.hidden=true;video.srcObject=null;peer.destroy();
