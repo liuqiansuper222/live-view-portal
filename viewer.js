@@ -13,27 +13,72 @@
  };
  const restart=()=>location.reload();
  tell('正在连接演示主机','连接和邀请验证将自动完成，无需主机手动同意。');
- if(!window.Peer||!window.crypto?.subtle||!window.RTCPeerConnection)return tell('浏览器不支持实时连接','请复制完整链接，在新版 Chrome、Edge 或 Safari 中打开。',restart);
+ if(!window.crypto?.subtle||!window.TextEncoder)return tell('浏览器不支持安全连接','请复制完整链接，在新版 Chrome、Edge 或 Safari 中打开。',restart);
  const enc=new TextEncoder();
  const key=await crypto.subtle.importKey('raw',enc.encode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign']);
  const sign=async data=>Array.from(new Uint8Array(await crypto.subtle.sign('HMAC',key,enc.encode(data))),n=>n.toString(16).padStart(2,'0')).join('');
  const mobile=matchMedia('(pointer:coarse)').matches||navigator.userAgentData?.mobile===true||(/iPhone|iPad|Android/i.test(navigator.userAgent)&&navigator.maxTouchPoints>0);
+ let current,retryTimer,leaving=false,switched=false,routeTask,playerTask;
+ const getRoute=async()=>{
+  const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),9000);
+  try{
+   const response=await fetch('./route.json?t='+Math.floor(Date.now()/60000),{cache:'no-store',credentials:'omit',signal:abort.signal,redirect:'error'});
+   if(!response.ok)return;
+   const data=await response.json();
+   if(data.version!==1||typeof data.box!=='string'||data.box.length>300)return;
+   const packet=Uint8Array.from(atob(data.box),s=>s.charCodeAt(0));
+   const master=await crypto.subtle.importKey('raw',enc.encode(secret),'HKDF',false,['deriveKey']);
+   const k=await crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-256',salt:enc.encode(host),info:enc.encode('live-view-route-v1')},master,{name:'AES-GCM',length:256},false,['decrypt']);
+   const addr=new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:packet.slice(0,12)},k,packet.slice(12)));
+   if(/^wss:\/\/[a-z0-9-]+\.trycloudflare\.com\/live$/.test(addr))return addr;
+  }catch{}finally{clearTimeout(timer)}
+ };
+ function loadBackup(){
+  if(routeTask)return routeTask;
+  return routeTask=getRoute().then(async addr=>{
+   if(!addr)return;
+   if(!playerTask)playerTask=new Promise(resolve=>{
+    const tag=document.createElement('script'),timer=setTimeout(()=>{tag.remove();resolve(false)},11000);
+    tag.dataset.backup='';tag.src='./backup.js?v=20261224-3';
+    tag.onload=()=>{clearTimeout(timer);resolve(typeof window.openBackupStream==='function')};
+    tag.onerror=()=>{clearTimeout(timer);resolve(false)};
+    document.head.appendChild(tag);
+   });
+   if(await playerTask)return addr;
+   playerTask=null;
+  }).catch(()=>{});
+ }
+ function useBackup(addr){
+  if(leaving||switched||!addr)return;
+  switched=true;clearTimeout(retryTimer);current?.stop();
+  canvas.remove();video.hidden=true;
+  tell('正在切换备用线路','主线路未连通，正在使用同一邀请重新连接。');
+  window.openBackupStream(addr).catch(()=>tell('备用线路暂时未连通','请点重新连接，或切换网络后再试。',restart));
+ }
+ async function backupOnly(){
+  tell('正在检查备用线路','请保持页面打开。');
+  const addr=await loadBackup();
+  if(addr)return useBackup(addr);
+  return tell('无法打开备用线路','请核对邀请是否完整，或切换网络后重新连接。',restart);
+ }
+ if(!window.Peer||!window.RTCPeerConnection||!window.peerjs?.util?.defaultConfig?.iceServers)return backupOnly();
  const options={secure:true,debug:0,config:{bundlePolicy:'max-bundle',
   iceServers:[{urls:'stun:stun.cloudflare.com:3478'},...peerjs.util.defaultConfig.iceServers]}};
- let current,retryTimer,leaving=false;
  function connect(attempt=0){
-  if(leaving)return;
+  if(leaving||switched)return;
   clearTimeout(retryTimer);
-  const peer=new Peer(crypto.randomUUID?.()||Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join(''),options);
+  let peer;
+  try{peer=new Peer(crypto.randomUUID?.()||Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join(''),options)}
+  catch{return backupOnly()}
   let pipe,call,ready=false,visible=false,lastState,pending=false,session,ended=false,challenge='',guard;
   let shared=false,gotOffer=false,wantPreview=false,previewShown=false,videoShown=false,manual=false,tapped=false;
   let phase='signal',since=0,paint=0,lastPreview=0,videoCount=0,previewCount=0,callback,qualityAt=0,lastCount=0,stableAt=0;
-  let lastVideoTime=0;
+  let lastVideoTime=0,backupTimer,choiceTimer;
   const send=data=>{if(!ended&&pipe?.open)pipe.send(data)};
   const push=(type,detail)=>{if(!ended&&ready)panel.contentWindow.postMessage({type,detail},'*')};
   function stop(){
    if(ended)return;
-   ended=true;clearTimeout(guard);clearInterval(beat);clearInterval(watch);
+   ended=true;clearTimeout(guard);clearTimeout(backupTimer);clearTimeout(choiceTimer);clearInterval(beat);clearInterval(watch);
    window.removeEventListener('message',onMessage);
    document.removeEventListener('visibilitychange',wake);
    if(callback!==undefined)video.cancelVideoFrameCallback?.(callback);
@@ -41,9 +86,16 @@
    panel.hidden=true;panel.removeAttribute('srcdoc');canvas.hidden=true;video.style.opacity='';
    peer.destroy();
   }
-  function fail(title,detail,permanent=false){
+  async function fail(title,detail,permanent=false){
    if(ended)return;
    stop();
+   if(!permanent&&!leaving&&!switched&&['signal','network','verify'].includes(phase)){
+    tell('正在检查备用线路','请保持页面打开。');
+    const addr=await loadBackup();
+    if(leaving||switched)return;
+    if(addr)return useBackup(addr);
+    routeTask=null;
+   }
    if(!permanent&&attempt<1&&!leaving){
     tell(title,'正在自动重连，请保持页面打开。');
     retryTimer=setTimeout(()=>connect(attempt+1),1300);
@@ -51,7 +103,7 @@
   }
   function problem(){
    if(phase==='signal')return fail('连接服务暂时不可用','未连上连接服务。请确认手机能访问当前网站，再点重新连接。');
-   if(phase==='network')return fail('当前网络未能连通主机','已连接到服务，但设备之间的实时通道未建立。可换用 Wi-Fi 重试，或请演示者检查中继。');
+   if(phase==='network')return fail('当前网络未能连通主机','主线路未连通，备用线路也暂不可用。请重新打开完整邀请，或切换网络再试。');
    if(phase==='verify')return fail('邀请验证未完成','实时通道已建立，但未收到完整的验证结果。请重新打开原始邀请链接。');
    if(!ready)return fail('互动面板未加载','请在系统浏览器中重新打开完整链接。');
    fail('实时画面传输中断','邀请已通过验证，但画面没有更新。请重新连接或切换网络。');
@@ -173,14 +225,33 @@
   current={stop};
   tell(attempt?'正在重新连接':'正在连接演示主机','连接和邀请验证将自动完成，无需主机手动同意。');
   wait('signal',12500);
+  const waiting=()=>!ended&&!leaving&&!switched&&(phase==='signal'||phase==='network')&&!pipe?.open;
+  function offerBackup(){
+   clearTimeout(choiceTimer);
+   choiceTimer=setTimeout(async()=>{
+    if(!waiting())return;
+    const addr=await loadBackup();
+    if(!waiting()||!addr)return;
+    tell(phase==='signal'?'正在连接演示主机':'正在建立实时通道','若仍未连通，将自动切换。也可以点下方按钮立即切换。',()=>{if(waiting())useBackup(addr)},'切换备用线路');
+   },3400);
+  }
+  offerBackup();
   peer.on('open',()=>{
    if(pipe||ended)return;
-   tell('正在建立实时通道','请保持页面打开。跨网连接可能需要几秒钟。');
+   tell('正在建立实时通道','正在尝试直连和中继，请保持页面打开。');
    wait('network',attempt?30000:22000);
-   pipe=peer.connect(host,{reliable:true,serialization:'binary'});
+   offerBackup();
+   backupTimer=setTimeout(async()=>{
+    if(!waiting())return;
+    const addr=await loadBackup();
+    if(waiting()&&addr)useBackup(addr);
+   },mobile?12500:17000);
+   try{pipe=peer.connect(host,{reliable:true,serialization:'binary'})}catch{return problem()}
+   if(!pipe)return problem();
    pipe.on('close',problem);pipe.on('error',problem);
    pipe.on('open',()=>{
     if(ended)return;
+    clearTimeout(backupTimer);clearTimeout(choiceTimer);
     wait('verify',28000);tell('正在自动验证邀请','已连接主机，正在获取互动面板。');
    });
    pipe.on('data',async m=>{
