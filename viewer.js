@@ -19,10 +19,11 @@
  const sign=async data=>Array.from(new Uint8Array(await crypto.subtle.sign('HMAC',key,enc.encode(data))),n=>n.toString(16).padStart(2,'0')).join('');
  const mobile=matchMedia('(pointer:coarse)').matches||navigator.userAgentData?.mobile===true||(/iPhone|iPad|Android/i.test(navigator.userAgent)&&navigator.maxTouchPoints>0);
  let current,retryTimer,leaving=false,switched=false,routeTask,playerTask;
- const getRoute=async()=>{
+ // Try independent encrypted routes. No part of the invitation is sent to the site.
+ const readRoute=async name=>{
   const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),9000);
   try{
-   const response=await fetch('./route.json?t='+Math.floor(Date.now()/60000),{cache:'no-store',credentials:'omit',signal:abort.signal,redirect:'error'});
+   const response=await fetch('./'+name+'?t='+Math.floor(Date.now()/15000),{cache:'no-store',credentials:'omit',signal:abort.signal,redirect:'error'});
    if(!response.ok)return;
    const data=await response.json();
    if(data.version!==1||typeof data.box!=='string'||data.box.length>300)return;
@@ -33,6 +34,14 @@
    if(/^wss:\/\/[a-z0-9-]+\.trycloudflare\.com\/live$/.test(addr))return addr;
   }catch{}finally{clearTimeout(timer)}
  };
+ const getRoute=()=>new Promise(resolve=>{
+  const names=['route.json','route-2.json'];
+  let left=names.length;
+  for(const name of names)readRoute(name).then(addr=>{
+   left--;
+   if(addr||left===0)resolve(addr);
+  });
+ });
  function loadBackup(){
   if(routeTask)return routeTask;
   return routeTask=getRoute().then(async addr=>{
@@ -61,7 +70,7 @@
   if(addr)return useBackup(addr);
   return tell('无法打开备用线路','请核对邀请是否完整，或切换网络后重新连接。',restart);
  }
- if(!window.Peer||!window.RTCPeerConnection||!window.peerjs?.util?.defaultConfig?.iceServers)return backupOnly();
+ if(new URLSearchParams(location.search).get('backup')==='1'||!window.Peer||!window.RTCPeerConnection||!window.peerjs?.util?.defaultConfig?.iceServers)return backupOnly();
  const options={secure:true,debug:0,config:{bundlePolicy:'max-bundle',
   iceServers:[{urls:'stun:stun.cloudflare.com:3478'},...peerjs.util.defaultConfig.iceServers]}};
  function connect(attempt=0){
@@ -89,7 +98,7 @@
   async function fail(title,detail,permanent=false){
    if(ended)return;
    stop();
-   if(!permanent&&!leaving&&!switched&&['signal','network','verify'].includes(phase)){
+   if(!permanent&&!leaving&&!switched){
     tell('正在检查备用线路','请保持页面打开。');
     const addr=await loadBackup();
     if(leaving||switched)return;
@@ -224,7 +233,7 @@
   },500);
   current={stop};
   tell(attempt?'正在重新连接':'正在连接演示主机','连接和邀请验证将自动完成，无需主机手动同意。');
-  wait('signal',12500);
+  wait('signal',mobile?8500:12500);
   const waiting=()=>!ended&&!leaving&&!switched&&(phase==='signal'||phase==='network')&&!pipe?.open;
   function offerBackup(){
    clearTimeout(choiceTimer);
@@ -233,7 +242,7 @@
     const addr=await loadBackup();
     if(!waiting()||!addr)return;
     tell(phase==='signal'?'正在连接演示主机':'正在建立实时通道','若仍未连通，将自动切换。也可以点下方按钮立即切换。',()=>{if(waiting())useBackup(addr)},'切换备用线路');
-   },3400);
+   },mobile?2200:3400);
   }
   offerBackup();
   peer.on('open',()=>{
@@ -245,14 +254,14 @@
     if(!waiting())return;
     const addr=await loadBackup();
     if(waiting()&&addr)useBackup(addr);
-   },mobile?12500:17000);
+   },mobile?8200:17000);
    try{pipe=peer.connect(host,{reliable:true,serialization:'binary'})}catch{return problem()}
    if(!pipe)return problem();
    pipe.on('close',problem);pipe.on('error',problem);
    pipe.on('open',()=>{
     if(ended)return;
     clearTimeout(backupTimer);clearTimeout(choiceTimer);
-    wait('verify',28000);tell('正在自动验证邀请','已连接主机，正在获取互动面板。');
+    wait('verify',mobile?16500:28000);tell('正在自动验证邀请','已连接主机，正在获取互动面板。');
    });
    pipe.on('data',async m=>{
     if(ended)return;
